@@ -20,6 +20,7 @@ class AudioEngine {
     this.beatAnalyser = null;
     this.graphUsers = 0; // componentes que leem os analisadores
     this.ctxRan = false; // o contexto já chegou a tocar (daí em diante, mudanças vão para o diário)
+    this.clock = null; // com a música na TV: função que diz em que segundo ela está
     // Contexto parado com o <audio> tocando = música muda: tenta retomar.
     this.audio.addEventListener('playing', () => this.resumeGraph());
   }
@@ -95,6 +96,21 @@ class AudioEngine {
   /** O <audio> está com esta faixa e em condições de tocar (sem erro)? */
   isReady(trackId) {
     return this.trackId === trackId && !this.audio.error;
+  }
+
+  /** Solta a faixa (a música foi para a TV): para o som e o download. */
+  unload() {
+    this.trackId = null;
+    this.audio.pause();
+    this.audio.removeAttribute('src');
+    this.audio.load();
+  }
+
+  /** Segundo da música que se ouve agora: o do <audio>, menos o atraso da saída de som, ou o da TV. */
+  now() {
+    if (this.clock) return this.clock();
+    const lag = this.ctx ? (this.ctx.outputLatency || 0) + (this.ctx.baseLatency || 0) : 0;
+    return this.audio.currentTime - lag;
   }
 
   async play() {

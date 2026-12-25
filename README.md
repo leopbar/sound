@@ -6,6 +6,8 @@ Busque qualquer música e ouça na hora. A busca e o áudio vêm do **YouTube** 
 React (Vite + Tailwind + Zustand)  ──/api──▶  nginx  ──▶  Express
                                                           ├─ /api/auth      (Better Auth: sessões, passkeys, OAuth)
                                                           ├─ /api/playlists (por usuário, PostgreSQL)
+                                                          ├─ /api/shares    (playlists e músicas entre usuários)
+                                                          ├─ /api/cast      (endereços assinados para a TV)
                                                           ├─ YouTube      (busca: Data API v3 ou busca interna)
                                                           ├─ Jamendo / Internet Archive (só stream de faixas já salvas)
                                                           └─ /api/stream  (yt-dlp, HTTP Range)
@@ -124,7 +126,7 @@ Testes do serviço: `cd server && npm test`.
 - **Sessões** — cookie `httpOnly` + `SameSite=Lax` (+ `Secure` em HTTPS), nada no `localStorage`; validade de 30 dias renovada com o uso; a tela *Conta* lista os dispositivos conectados e permite encerrá-los. Trocar/redefinir a senha encerra as outras sessões.
 - **Proteções** — CSRF por verificação de `Origin`/Fetch Metadata, rate limit nas rotas de login/cadastro/recuperação (5 tentativas/min por IP), mensagens que não revelam se um e-mail existe, CSP e headers de segurança no nginx, HSTS no Caddy.
 
-Todo o app exige login: busca e streaming respondem `401` sem sessão.
+Todo o app exige login: busca e streaming respondem `401` sem sessão. A única exceção é o áudio pedido pela TV, com um endereço assinado e temporário (veja "Tocar na TV").
 
 ## Administração
 
@@ -142,7 +144,26 @@ A senha temporária fica disponível em "Ver senha" até o usuário entrar e def
 
 Ficam no PostgreSQL, ligadas ao usuário que as criou. **Toda** consulta filtra por `user_id` da sessão, então a playlist de outra pessoa é indistinguível de uma inexistente (`404`). Excluir a conta apaga as playlists (FK em cascata). Playlists criadas antes do login (guardadas no navegador) são importadas para a conta no primeiro acesso.
 
-Desenvolvimento com hot reload (Vite em http://localhost:5173, `node --watch` no backend):
+## Enviar para outro usuário
+
+- **Uma música**: o aviãozinho na barra do player (a que está tocando), em cada linha da playlist ou no menu do "+" nos resultados da busca. Quem recebe vê um convite na tela; se aceitar, a música toca na hora, sem apagar a fila que a pessoa ouvia. Várias músicas mandadas pela mesma pessoa chegam num convite só.
+- **Uma playlist**: botão **Compartilhar** no topo dela. Quem aceita ganha uma cópia, sem mexer nas playlists que já tem.
+
+O convite aparece em até 20 s com o app aberto (ou assim que ele for aberto), e quem enviou é avisado da resposta. Na escolha de quem vai receber aparece só o nome dos outros usuários, nunca o e-mail.
+
+## Tocar na TV
+
+O botão da TV, na barra do player, abre a lista de TVs do Chrome e manda a música atual, do ponto em que estava, com o resto da fila. A TV busca o áudio direto no servidor, então segue tocando com a tela do celular apagada; o app vira o controle remoto (pausa, próxima, progresso, volume). Tocar de novo no botão permite parar ou continuar a música neste aparelho.
+
+- **TV**: precisa ter Google Cast (Chromecast, Google TV, Android TV ou TV com Cast embutido) e estar no mesmo Wi-Fi do aparelho.
+- **Navegador**: Chrome, no Android ou no computador, com o app em HTTPS. No iPhone/Safari o botão abre a lista do AirPlay.
+- **Endereço**: a TV precisa alcançar o `APP_URL`. Em `localhost` não funciona.
+
+Como a TV não tem o login, cada faixa vai com um endereço assinado que vale só para ela, por 24 h, e só enquanto a sessão de quem mandou existir. O SDK do Google Cast (`www.gstatic.com`) só é baixado quando o botão é usado.
+
+## Desenvolvimento
+
+Hot reload (Vite em http://localhost:5173, `node --watch` no backend):
 
 ```bash
 docker compose -f docker-compose.dev.yml up
@@ -166,7 +187,8 @@ docker compose -f docker-compose.dev.yml up
 | `YOUTUBE_API_KEY` | Opcional. Busca via Data API v3 (mais precisa). Sem chave — ou com a cota esgotada — usa a busca interna (parse do `ytInitialData`). |
 | `JAMENDO_CLIENT_ID` | Opcional. Necessário só para tocar faixas do Jamendo já salvas em playlists. |
 | `YTDLP_COOKIES_FILE` | Opcional. Arquivo de cookies (formato Netscape) caso o YouTube exija verificação anti-bot. |
-| `YTDLP_WORKERS` | Opcional. Processos permanentes do yt-dlp (padrão 2; `0` = só a linha de comando). |
+| `AUDIO_CACHE_MB` | Opcional. Espaço, em MB, para as cópias das músicas no disco do servidor (padrão 4096, cerca de mil músicas; `0` desliga). |
+| `YTDLP_WORKERS` | Opcional. Processos permanentes do yt-dlp (padrão 3; `0` = só a linha de comando). |
 | `YTDLP_PLAYER_CACHE` | Opcional. `0` desliga o cache do player do YouTube já analisado (padrão: ligado; sem ele cada música refaz a análise, bem mais lenta em servidor com pouca CPU). |
 | `YTDLP_AUTO_UPDATE` | Opcional. `0` desliga a atualização automática do yt-dlp (padrão: ligada). |
 | `YTDLP_UPDATE_HOURS` | Opcional. Intervalo, em horas, entre as conferências de versão nova do yt-dlp (padrão 6). |
@@ -185,11 +207,15 @@ Todas as rotas abaixo (exceto `/api/health`, `/api/auth/*` e `/api/auth-config`)
 | `POST /api/playlists/:id/tracks` · `DELETE /api/playlists/:id/tracks/:trackId` | Adiciona `{ track }` / remove uma faixa. |
 | `PUT /api/playlists/:id/order` | `{ ids }`: nova ordem das faixas. |
 | `POST /api/playlists/import` | `{ playlists }`: importa playlists do navegador. |
+| `GET /api/shares/users` · `GET /api/shares/inbox` | Para quem dá para enviar (só id e nome) / convites recebidos e respostas aos enviados. |
+| `POST /api/shares` | `{ playlistId, userId }` envia uma playlist. Respostas: `POST /api/shares/:id/accept` · `/decline` · `/seen`. |
+| `POST /api/shares/tracks` | `{ track, userId }` envia uma música. Respostas: `POST /api/shares/tracks/respond` `{ ids, accept }` · `/seen` `{ ids }`. |
+| `POST /api/cast/tickets` | `{ paths }` (os `streamUrl` das faixas) → `{ tracks }` com os endereços assinados para a TV: `{ path, ticket, contentType, cover }[]`. |
 | `POST /api/admin/users` | Admin: `{ name, email, role? }` cadastra usuário → `{ user, password }` (senha temporária). |
 | `GET /api/admin/users/:id/temp-password` | Admin: senha temporária pendente (404 depois que o usuário a troca). |
 | `POST /api/admin/users/:id/temp-password` | Admin: gera nova senha temporária `{ password }`. Demais ações de admin: `/api/auth/admin/*`. |
 | `GET /api/search?q=` | Vídeos na ordem do próprio YouTube (30 s a 20 min; `/api/search/youtube` é alias antigo): `{ id, kind: 'video', title, artist (canal), thumbnail, duration, views, source, streamUrl }[]`. |
-| `GET /api/stream/:videoId` | Áudio do YouTube (`audioonly`/`highestaudio`), com suporte a `Range` (seek). |
+| `GET /api/stream/:videoId` | Áudio do YouTube (`audioonly`/`highestaudio`), com suporte a `Range` (seek). Aceita a sessão ou, na TV, `?cast=<ticket>`. |
 | `GET /api/stream/jamendo/:id` | Proxy do MP3 do Jamendo. |
 | `GET /api/stream/archive/:identifier/*` | Proxy de arquivo do Internet Archive. |
 
@@ -204,6 +230,7 @@ O frontend lê essa mensagem, mostra um aviso e pula para a próxima faixa da fi
 ## Decisões de arquitetura
 
 - **yt-dlp sempre aberto.** O áudio do YouTube é resolvido pelo **yt-dlp** (instalado na imagem, usando o Node como runtime JS). Ele fica aberto em processos permanentes (`ytdlp_worker.py`, ~1,2 s por música em vez de ~3 s abrindo um processo a cada vez), com a linha de comando como reserva se nenhum estiver livre ou se um cair. O `ytdl-core` (`@distube/ytdl-core`) foi removido: o repositório foi arquivado em ago/2025 e ele falhava sempre. **Atualização automática**: o YouTube muda o player com frequência e um yt-dlp parado para de funcionar. O servidor confere o PyPI 2 min depois de subir, a cada 6 h e logo após falhas (no máximo a cada 30 min); havendo versão nova, instala no volume `ytdlp` (com `nice`), testa resolvendo um vídeo e passa a usá-la nos processos permanentes e na linha de comando, sem reiniciar. O log mostra `[ytdlp] atualizado de X para Y`.
+- **Cópia das músicas no disco.** A primeira vez que uma música toca leva uns 8 s: é preciso resolver o endereço e o YouTube só o libera depois do tempo do anúncio que mostraria. O endereço vale poucas horas, então isso se repetia a cada dia. Agora o servidor guarda a música inteira (~4 MB) no volume `audio` e, da segunda vez em diante, ela começa em menos de meio segundo. As das playlists de quem abre o app, as mais tocadas e as enviadas a alguém são guardadas antes do primeiro toque, aos poucos. Passando de `AUDIO_CACHE_MB`, saem as que não tocam há mais tempo; o disco nunca fica com menos de 2 GB livres. O volume pode ser apagado a qualquer momento.
 - **Seek de verdade.** O proxy repassa `Range`/`Content-Range`, então a seekbar funciona sem baixar a faixa inteira.
 - **Mesma origem.** O nginx serve o app e faz proxy de `/api` (com `proxy_buffering off`), o que evita CORS no `<audio>` e permite que o `AnalyserNode` leia as amostras para o visualizador.
 - **Busca só no YouTube.** Havia também uma busca no catálogo MusicBrainz (gravação → vídeo casado por pontuação), removida porque trazia versões erradas com frequência; a ordem do próprio YouTube acerta mais.

@@ -63,7 +63,7 @@ export const playlistsApi = {
   restoreOrder: (id) => request(`${pl(id)}/restore-order`, { method: 'POST', body: {} }),
 };
 
-/** Compartilhamento de playlists entre usuários (o destinatário recebe uma cópia ao aceitar). */
+/** Compartilhamento entre usuários: playlists (quem aceita recebe uma cópia) e músicas avulsas. */
 const share = (id) => `/api/shares/${encodeURIComponent(id)}`;
 
 export const sharesApi = {
@@ -73,6 +73,19 @@ export const sharesApi = {
   accept: (id) => request(`${share(id)}/accept`, { method: 'POST', body: {} }).then((r) => r.playlist),
   decline: (id) => request(`${share(id)}/decline`, { method: 'POST', body: {} }),
   seen: (id) => request(`${share(id)}/seen`, { method: 'POST', body: {} }),
+  sendTrack: (track, userId) => request('/api/shares/tracks', { method: 'POST', body: { track, userId } }),
+  respondTracks: (ids, accept) => request('/api/shares/tracks/respond', { method: 'POST', body: { ids, accept } }),
+  seenTracks: (ids) => request('/api/shares/tracks/seen', { method: 'POST', body: { ids } }),
+};
+
+/** Envio para a TV: { ticket, contentType, cover } de cada faixa, na mesma ordem (a TV não tem o login). */
+export const castApi = {
+  tickets: (tracks) =>
+    request('/api/cast/tickets', {
+      method: 'POST',
+      body: { paths: tracks.map((t) => t.streamUrl) },
+      signal: AbortSignal.timeout(15_000),
+    }).then((r) => r.tracks),
 };
 
 /** Admin: cadastro de usuários e senhas temporárias (troca obrigatória no próximo login). */

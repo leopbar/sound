@@ -3,7 +3,7 @@
  * atualizado com frequência e resolve assinaturas/n-params usando o Node como runtime JS.
  *
  * Dois caminhos:
- *  - processos permanentes (ytdlp_worker.py; YTDLP_WORKERS, padrão 2): um vídeo por vez cada, com
+ *  - processos permanentes (ytdlp_worker.py; YTDLP_WORKERS, padrão 3): um vídeo por vez cada, com
  *    o player do YouTube já analisado em cache (é o que deixa o desafio JS barato);
  *  - linha de comando, um processo por vídeo, igual à do yt-dlp e bem mais lenta (analisa o
  *    player inteiro a cada vídeo): reserva quando não há processo permanente, quando ele cai,
@@ -26,7 +26,7 @@ const update = require('./ytdlpUpdate');
 const PYTHON = process.env.YTDLP_PYTHON || 'python3';
 const WORKER_SCRIPT = path.join(__dirname, 'ytdlp_worker.py');
 const workersEnv = parseInt(process.env.YTDLP_WORKERS, 10);
-const POOL_SIZE = Number.isFinite(workersEnv) && workersEnv >= 0 ? Math.min(workersEnv, 8) : 2;
+const POOL_SIZE = Number.isFinite(workersEnv) && workersEnv >= 0 ? Math.min(workersEnv, 8) : 3;
 
 const CLI_TIMEOUT_MS = 40_000;
 const WORKER_TIMEOUT_MS = 35_000;
@@ -36,7 +36,11 @@ const WORKER_MAX_JOBS = 300; // recicla de tempos em tempos (a memória do yt-dl
 const QUEUE_WAIT_MS = 20_000;
 const LOW_MAX_AGE_MS = 60_000; // pré-carga parada na fila há esse tempo já não interessa
 const LOW_QUEUE_MAX = 8; // pré-cargas na fila; passando disso, saem as mais antigas
-const RESPAWN_MS =[1000, 5000, 30_000, 120_000]; // depois de quedas seguidas
+// Conferência do player do YouTube (ver keepWarm): sozinha de tempos em tempos, e antes quando
+// alguém está com o app aberto.
+const CHECK_EVERY_MS = 2 * 60 * 60_000;
+const CHECK_IN_USE_MS = 30 * 60_000;
+const RESPAWN_MS = [1000, 5000, 30_000, 120_000]; // depois de quedas seguidas
 const FORMAT = 'bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio';
 
 const watchUrl = (videoId) => `https://www.youtube.com/watch?v=${videoId}`;
@@ -232,6 +236,7 @@ async function start() {
   if (!(await isAvailable())) return;
   if (POOL_SIZE) spawnWorkers();
   warmUp();
+  setInterval(() => keepWarm(CHECK_EVERY_MS), 10 * 60_000).unref();
   // Versão nova instalada: troca os processos permanentes (a linha de comando já usa a nova).
   update.schedule(onNewVersion);
 }
@@ -260,13 +265,26 @@ function onNewVersion() {
  * Resolve um vídeo qualquer para o player do YouTube ficar analisado em cache: sem isso, a primeira
  * música depois de subir (ou de trocar de versão) pagaria a análise inteira.
  */
-function warmUp() {
+function warmUp(label = 'aquecimento') {
   if (!POOL_SIZE) return;
   const t0 = Date.now();
+  lastWarmUpAt = t0;
   resolveAudio(update.TEST_VIDEO, { priority: 'low' }).then(
-    () => console.log(`[ytdlp] aquecimento: player do YouTube pronto em ${((Date.now() - t0) / 1000).toFixed(1)} s`),
-    (err) => console.warn(`[ytdlp] aquecimento falhou: ${err.message}`)
+    () => console.log(`[ytdlp] ${label}: player do YouTube pronto em ${((Date.now() - t0) / 1000).toFixed(1)} s`),
+    (err) => console.warn(`[ytdlp] ${label} falhou: ${err.message}`)
   );
+}
+
+let lastWarmUpAt = 0;
+let lastResolvedAt = 0; // última música resolvida por um processo permanente
+
+/**
+ * O YouTube troca o player a cada poucos dias, e o primeiro vídeo depois da troca paga a análise
+ * inteira (15 a 33 s no VPS: eram as piores demoras do log). Se faz `maxAge` que nada é resolvido,
+ * confere com um vídeo qualquer para esse preço não cair no clique de alguém.
+ */
+function keepWarm(maxAge = CHECK_IN_USE_MS) {
+  if (Date.now() - Math.max(lastResolvedAt, lastWarmUpAt) >= maxAge) warmUp('conferência');
 }
 
 /* ------------------------------------------------------------------ */
@@ -366,6 +384,7 @@ async function resolveAudio(videoId, { priority = 'high', cli = false, fresh = f
   if (!cli && POOL_SIZE) {
     try {
       const { format, queuedMs } = await viaWorker(videoId, priority, fresh);
+      lastResolvedAt = Date.now();
       return { ...toSource(format), via: 'worker', queuedMs };
     } catch (err) {
       // Erro do vídeo ou do yt-dlp, ou pré-carga que ficou sem processo (`unavailable`): quem
@@ -387,4 +406,4 @@ function suspectOutdated(reason) {
   update.checkSoon(reason);
 }
 
-module.exports = { isAvailable, start, recycle, purgePlayers, resolveAudio, prioritize, suspectOutdated };
+module.exports = { isAvailable, start, recycle, purgePlayers, resolveAudio, prioritize, suspectOutdated, keepWarm };

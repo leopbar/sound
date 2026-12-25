@@ -9,6 +9,7 @@ import AdminView from './components/AdminView';
 import ForcePasswordChange from './components/ForcePasswordChange';
 import InstallButton from './components/InstallButton';
 import DialogHost from './components/DialogHost';
+import ShareDialog from './components/ShareDialog';
 import ShareInbox from './components/ShareInbox';
 import ValidationBubble from './components/ValidationBubble';
 import { Spinner } from './components/Icons';
@@ -106,6 +107,7 @@ function Player({ session, config }) {
       </main>
 
       <PlayerBar />
+      <ShareDialog />
       <ShareInbox />
     </div>
   );

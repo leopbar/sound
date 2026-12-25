@@ -51,6 +51,9 @@ services:
       - ./secrets:/secrets
       # Versões do yt-dlp instaladas pela atualização automática (services/ytdlpUpdate.js).
       - ytdlp:/data/ytdlp
+      # Cópias das músicas já tocadas (services/audioCache.js; limite em AUDIO_CACHE_MB). É só
+      # cache: pode ser apagado.
+      - audio:/data/audio
 
   libretranslate:
     image: libretranslate/libretranslate@sha256:cf85439147da3cf73fb525a303cfeb884946a9bc633083143bd771d6c6efb007
@@ -113,6 +116,7 @@ services:
 
 volumes:
   ytdlp:
+  audio:
   translation_models:
   pgdata:
   caddy_data:

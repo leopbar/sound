@@ -28,6 +28,8 @@ const TEST_VIDEO = process.env.YTDLP_TEST_VIDEO || 'jNQXAC9IVRw';
 const PYPI_URL = 'https://pypi.org/pypi/yt-dlp/json';
 const PIP_TIMEOUT_MS = 10 * 60_000;
 const TEST_TIMEOUT_MS = 90_000;
+const VERSION_TIMEOUT_MS = 30_000;
+const VERSION_ATTEMPTS = 10;
 
 let imageVersion = null; // versão instalada na imagem (sem PYTHONPATH)
 let canWrite = false; // pasta das versões gravável (senão, nada de atualização)
@@ -98,14 +100,20 @@ function exec(cmd, args, { timeout, envVars = process.env, maxBuffer = 32 * 1024
   });
 }
 
-/** Versão do yt-dlp num diretório (null = a da imagem); null se não carregar. */
+/**
+ * Versão do yt-dlp num diretório (null = a da imagem); null se não carregar. Tempo esgotado não é
+ * resposta (máquina ocupada logo depois do deploy): tenta de novo. Antes, o servidor concluía que o
+ * yt-dlp não existia e ficava sem os processos permanentes até alguém reiniciá-lo.
+ */
 async function versionIn(dir) {
   const envVars = dir ? { ...process.env, PYTHONPATH: dir } : process.env;
-  try {
-    const { stdout } = await exec(PYTHON, ['-m', 'yt_dlp', '--version'], { timeout: 30_000, envVars });
-    return stdout.trim() || null;
-  } catch {
-    return null;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const { stdout } = await exec(PYTHON, ['-m', 'yt_dlp', '--version'], { timeout: VERSION_TIMEOUT_MS, envVars });
+      return stdout.trim() || null;
+    } catch (err) {
+      if (!err.timedOut || attempt >= VERSION_ATTEMPTS) return null;
+    }
   }
 }
 

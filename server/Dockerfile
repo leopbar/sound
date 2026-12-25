@@ -9,8 +9,9 @@ RUN apk add --no-cache python3 py3-pip \
  && pip install --no-cache-dir --break-system-packages "yt-dlp[default]${YTDLP_VERSION:+==$YTDLP_VERSION}" \
  && yt-dlp --version
 
-# Versões do yt-dlp instaladas pela atualização automática (volume; do usuário node).
-RUN mkdir -p /data/ytdlp && chown node:node /data/ytdlp
+# Volumes do usuário node: versões do yt-dlp instaladas pela atualização automática e cópias das
+# músicas já tocadas (services/audioCache.js).
+RUN mkdir -p /data/ytdlp /data/audio && chown node:node /data/ytdlp /data/audio
 
 WORKDIR /app
 ENV NODE_ENV=production

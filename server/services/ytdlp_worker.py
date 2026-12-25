@@ -12,6 +12,8 @@ disputada). O yt-dlp sabe guardar o player já analisado ("preprocessed player")
 versão do player) e ele não os apaga. Aqui fica ligado, com a limpeza feita por nós:
   - pasta de cache própria, uma por versão do yt-dlp (o formato pode mudar entre versões);
   - só os KEEP_PLAYERS players mais recentes ficam no disco;
+  - player novo é analisado por um processo de cada vez: o outro espera e aproveita o resultado
+    (dois analisando ao mesmo tempo disputavam a CPU, e os dois demoravam o dobro);
   - {"fresh": true} no pedido apaga os players guardados antes de resolver (o servidor manda
     quando o YouTube nega a URL duas vezes seguidas ou quando a linha de comando acertou onde
     este processo errou).
@@ -23,11 +25,14 @@ Protocolo (uma linha JSON por mensagem):
   stdout:            {"id": 1, "ok": true, "format": {url, http_headers, ext, filesize, available_at}}
                      {"id": 1, "ok": false, "error": "ERROR: [youtube] ...: Private video ..."}
 """
+import contextlib
+import fcntl
 import glob
 import json
 import os
 import shutil
 import sys
+import time
 
 # O yt-dlp (e o que ele chamar) não pode escrever no canal das respostas.
 out = sys.stdout
@@ -40,6 +45,53 @@ COOKIES = os.environ.get('YTDLP_COOKIES_FILE') or None
 CACHE_ROOT = os.environ.get('YTDLP_CACHE_DIR') or os.path.join(os.path.expanduser('~'), '.cache', 'sound-ytdlp')
 CACHE_DIR = os.path.join(CACHE_ROOT, VERSION)
 KEEP_PLAYERS = 8  # ~4 MB cada; o YouTube costuma ter 1 ou 2 players em uso ao mesmo tempo
+ANALYSIS_WAIT = 20  # s; passando disso, analisa por conta própria (o servidor desiste em 35 s)
+
+
+@contextlib.contextmanager
+def analysis_turn():
+    """Vez de analisar um player novo: espera o outro processo terminar (trava num arquivo)."""
+    try:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        lock = open(os.path.join(CACHE_DIR, 'analysis.lock'), 'w')
+    except OSError:
+        lock = open(os.devnull, 'w')  # sem onde travar: cada um por si, como antes
+    with lock:  # a trava sai ao fechar o arquivo (ou se o processo morrer)
+        deadline = time.monotonic() + ANALYSIS_WAIT
+        while time.monotonic() < deadline:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                time.sleep(0.1)
+        yield
+
+
+def share_analysis(provider):
+    """
+    Faz o desafio JS de um player ainda sem cache esperar a vez; os já analisados seguem direto.
+    Usa nomes internos do yt-dlp: se algum mudar numa versão nova, o desafio segue sem a trava.
+    """
+    solve = provider._real_bulk_solve
+
+    def is_cached(self, requests):
+        try:
+            return all(
+                os.path.exists(self.ie.cache._get_cache_fn(self._CACHE_SECTION, f'player:{r.input.player_url}', 'json'))
+                for r in requests)
+        except Exception:  # noqa: BLE001
+            return True
+
+    def solve_in_turn(self, requests, *args, **kwargs):
+        if is_cached(self, requests):
+            yield from solve(self, requests, *args, **kwargs)
+            return
+        with analysis_turn():
+            # Refaz tudo aqui dentro: se o outro processo analisou o player, já sai do cache.
+            responses = list(solve(self, requests, *args, **kwargs))
+        yield from responses
+
+    provider._real_bulk_solve = solve_in_turn
 
 
 def enable_player_cache():
@@ -52,6 +104,8 @@ def enable_player_cache():
         if not hasattr(EJSBaseJCP, '_ENABLE_PREPROCESSED_PLAYER_CACHE'):
             return None
         EJSBaseJCP._ENABLE_PREPROCESSED_PLAYER_CACHE = True
+        if hasattr(EJSBaseJCP, '_real_bulk_solve'):
+            share_analysis(EJSBaseJCP)
         return os.path.join(CACHE_DIR, getattr(EJSBaseJCP, '_CACHE_SECTION', 'challenge-solver'))
     except Exception as err:  # noqa: BLE001
         print(f'[ytdlp_worker] cache do player indisponível: {err}', file=sys.stderr)

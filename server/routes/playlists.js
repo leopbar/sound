@@ -2,6 +2,7 @@ const crypto = require('crypto');
 const express = require('express');
 const { pool, transaction } = require('../db');
 const { HttpError } = require('../lib/errors');
+const prepare = require('../services/prepare');
 
 /**
  * Playlists do usuário logado. Toda query filtra por user_id = req.user.id: uma
@@ -115,12 +116,15 @@ async function insertPlaylist(db, userId, name, tracks) {
 router.get('/', wrap(async (req, res) => {
   const { rows } = await pool.query('SELECT * FROM playlist WHERE user_id = $1 ORDER BY created_at, id', [req.user.id]);
   res.set('Cache-Control', 'private, no-store').json({ playlists: rows.map(toJson) });
+  // O app acabou de abrir: deixa as músicas dele prontas no disco, das listas mexidas por último em diante.
+  prepare.later([...rows].sort((a, b) => b.updated_at - a.updated_at).flatMap((p) => p.tracks));
 }));
 
 router.post('/', wrap(async (req, res) => {
   const name = cleanName(req.body?.name);
   const tracks = req.body?.track ? [cleanTrack(req.body.track)] : [];
   res.status(201).json(await insertPlaylist(pool, req.user.id, name, tracks));
+  prepare.soon(tracks);
 }));
 
 /** Importa as playlists que estavam só no navegador (versão sem login). */
@@ -169,6 +173,7 @@ router.post('/:id/tracks', wrap(async (req, res) => {
     if (tracks.length >= MAX_TRACKS) throw new HttpError(409, 'TRACK_LIMIT', `Limite de ${MAX_TRACKS} faixas por playlist.`);
     return [...tracks, track];
   }));
+  prepare.soon([track]);
 }));
 
 router.delete('/:id/tracks/:trackId', wrap(async (req, res) => {
@@ -210,4 +215,4 @@ router.post('/:id/restore-order', wrap(async (req, res) => {
   }));
 }));
 
-module.exports = Object.assign(router, { insertPlaylist });
+module.exports = Object.assign(router, { insertPlaylist, cleanTrack });

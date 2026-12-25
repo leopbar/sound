@@ -1,29 +1,54 @@
 import { create } from 'zustand';
 import { sharesApi } from '../lib/api';
 import { usePlaylistStore } from './playlistStore';
-import { usePlayerStore } from './playerStore';
+import { usePlayerStore, notify } from './playerStore';
 
 const POLL_MS = 20_000;
-
-const notify = (text) => usePlayerStore.setState({ notice: { id: Date.now(), text } });
 
 let timer = null;
 let inflight = null;
 
+const EMPTY = {
+  incoming: [], // convites de playlist recebidos, aguardando resposta
+  outcomes: [], // respostas aos convites de playlist enviados
+  incomingTracks: [], // músicas recebidas, aguardando resposta
+  trackOutcomes: [], // respostas às músicas enviadas
+};
+
+// Músicas já respondidas (ou respostas já vistas) aqui: uma consulta em andamento ainda as traria.
+const done = new Set();
+const notDone = (list = []) => list.filter((s) => !done.has(s.id));
+
+/** Avisa o servidor; se não der, elas voltam a aparecer na próxima consulta. */
+async function settle(ids, tell) {
+  ids.forEach((id) => done.add(id));
+  await tell(ids).catch(() => ids.forEach((id) => done.delete(id)));
+}
+
 /**
- * Convites de compartilhamento: os recebidos (aguardando aceitar/recusar) e as respostas aos
- * enviados. Consulta o servidor a cada 20 s com a tela visível e quando ela volta a aparecer.
+ * Compartilhamento: a janela de envio e a caixa de entrada (convites recebidos e respostas aos
+ * enviados). Consulta o servidor a cada 20 s com a tela visível e quando ela volta a aparecer.
  */
 export const useShareStore = create((set, get) => ({
-  incoming: [],
-  outcomes: [],
+  ...EMPTY,
   busy: false,
+  compose: null, // janela de envio aberta: { playlist } ou { track }
+
+  openCompose(compose) {
+    set({ compose });
+  },
+
+  closeCompose() {
+    set({ compose: null });
+  },
 
   refresh() {
     if (inflight) return inflight;
     inflight = sharesApi
       .inbox()
-      .then(({ incoming, outcomes }) => timer && set({ incoming, outcomes }))
+      .then(({ incoming, outcomes, incomingTracks, trackOutcomes }) => {
+        if (timer) set({ incoming, outcomes, incomingTracks: notDone(incomingTracks), trackOutcomes: notDone(trackOutcomes) });
+      })
       .catch(() => {}) // sem rede: tenta na próxima rodada
       .finally(() => {
         inflight = null;
@@ -47,7 +72,7 @@ export const useShareStore = create((set, get) => ({
       window.removeEventListener('online', timer.tick);
       timer = null;
     }
-    set({ incoming: [], outcomes: [], busy: false });
+    set({ ...EMPTY, busy: false, compose: null });
   },
 
   async respond(share, accept) {
@@ -75,5 +100,19 @@ export const useShareStore = create((set, get) => ({
   async acknowledge(outcome) {
     set({ outcomes: get().outcomes.filter((o) => o.id !== outcome.id) });
     await sharesApi.seen(outcome.id).catch(() => {});
+  },
+
+  /** Responde às músicas recebidas de uma pessoa (`shares`); aceitas, tocam na hora. */
+  respondTracks(shares, accept) {
+    // Antes de falar com o servidor: o navegador só deixa tocar logo depois do toque.
+    if (accept) usePlayerStore.getState().playNow(shares.map((s) => s.track));
+    settle(shares.map((s) => s.id), (ids) => sharesApi.respondTracks(ids, accept));
+    set({ incomingTracks: notDone(get().incomingTracks) });
+  },
+
+  /** O remetente viu as respostas de uma pessoa. */
+  acknowledgeTracks(outcomes) {
+    settle(outcomes.map((o) => o.id), sharesApi.seenTracks);
+    set({ trackOutcomes: notDone(get().trackOutcomes) });
   },
 }));

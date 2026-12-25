@@ -1,12 +1,12 @@
 import { useState } from 'react';
 import { usePlaylistStore } from '../store/playlistStore';
 import { usePlayerStore, selectCurrentTrack } from '../store/playerStore';
+import { useShareStore } from '../store/shareStore';
 import { formatTime } from '../lib/format';
 import { useSortable } from '../lib/useSortable';
 import { confirmDialog } from '../lib/dialog';
 import Artwork from './Artwork';
-import ShareDialog from './ShareDialog';
-import { PlayIcon, PauseIcon, ShuffleIcon, RestoreIcon, GripIcon, ShareIcon, Spinner } from './Icons';
+import { PlayIcon, PauseIcon, ShuffleIcon, RestoreIcon, GripIcon, ShareIcon, SendIcon, Spinner } from './Icons';
 
 function CreateForm() {
   const create = usePlaylistStore((s) => s.create);
@@ -43,9 +43,9 @@ function PlaylistDetail({ playlist, onBack }) {
   const status = usePlayerStore((s) => s.status);
   const failed = usePlayerStore((s) => s.failed);
   const { playQueue, toggle } = usePlayerStore.getState();
+  const { openCompose } = useShareStore.getState();
   const [name, setName] = useState(playlist.name);
   const [busy, setBusy] = useState(false);
-  const [sharing, setSharing] = useState(false);
   const { drag, rowProps, handleProps } = useSortable({
     count: playlist.tracks.length,
     onMove: (from, to) => moveTrack(playlist.id, from, to),
@@ -70,14 +70,13 @@ function PlaylistDetail({ playlist, onBack }) {
         </button>
         <button
           type="button"
-          onClick={() => setSharing(true)}
+          onClick={() => openCompose({ playlist })}
           title="Compartilhar esta lista com outro usuário"
           className="flex items-center gap-1.5 rounded-full bg-surface-700 px-4 py-1.5 text-sm font-medium hover:bg-surface-600"
         >
           <ShareIcon className="h-4 w-4" /> Compartilhar
         </button>
       </div>
-      {sharing && <ShareDialog playlist={playlist} onClose={() => setSharing(false)} />}
       <input
         value={name}
         onChange={(e) => setName(e.target.value)}
@@ -203,6 +202,15 @@ function PlaylistDetail({ playlist, onBack }) {
                       ▼
                     </button>
                   </span>
+                  <button
+                    type="button"
+                    onClick={() => openCompose({ track })}
+                    aria-label={`Enviar ${track.title} para um usuário`}
+                    title="Enviar esta música para um usuário"
+                    className="shrink-0 p-2 text-zinc-500 hover:text-white"
+                  >
+                    <SendIcon width={16} height={16} />
+                  </button>
                   <button
                     type="button"
                     onClick={() => removeTrack(playlist.id, track.id)}

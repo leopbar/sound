@@ -1,11 +1,12 @@
 const express = require('express');
 const musicService = require('../services/musicService');
 const streamService = require('../services/streamService');
+const prepare = require('../services/prepare');
 const lyricsService = require('../services/lyrics');
 const translateService = require('../services/translate');
 const chartsService = require('../services/charts');
 const { rateLimit } = require('../middleware/throttle');
-const { requireAuth } = require('../middleware/requireAuth');
+const { requireAuth, requireAuthOrTicket } = require('../middleware/requireAuth');
 const { HttpError } = require('../lib/errors');
 
 const router = express.Router();
@@ -14,7 +15,24 @@ const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).cat
 
 router.get('/health', (req, res) => res.json({ ok: true, uptime: process.uptime() }));
 
-// Daqui para baixo (busca e streaming), só usuários logados.
+// Áudio: única rota que também aceita o endereço assinado da TV, por isso vem antes do requireAuth.
+const streamLimit = rateLimit({ windowMs: 60_000, max: 240 }); // seeks geram várias requisições
+router.use('/stream', streamLimit, requireAuthOrTicket);
+
+// Rotas específicas antes da rota genérica do YouTube.
+router.get('/stream/jamendo/:trackId', wrap((req, res) =>
+  streamService.streamJamendo(req.params.trackId, req, res)
+));
+
+router.get('/stream/archive/:identifier/*', wrap((req, res) =>
+  streamService.streamArchive(req.params.identifier, req.params[0], req, res)
+));
+
+router.get('/stream/:videoId', wrap((req, res) =>
+  streamService.streamYouTube(req.params.videoId, req, res)
+));
+
+// Daqui para baixo, só usuários logados.
 router.use(requireAuth);
 
 function readQuery(req) {
@@ -42,6 +60,7 @@ router.get(['/search', '/search/youtube'], rateLimit({ windowMs: 60_000, max: 30
 router.get('/charts/top', rateLimit({ windowMs: 60_000, max: 30 }), wrap(async (req, res) => {
   const chart = await chartsService.getGlobalTop();
   streamService.prefetch(chart.tracks.slice(0, 2).map((t) => t.sourceId));
+  prepare.later(chart.tracks);
   // Sem cache no navegador: o servidor já guarda a lista, e uma troca de fonte vale na hora.
   res.set('Cache-Control', 'no-store').json(chart);
 }));
@@ -86,7 +105,7 @@ router.post(
 // começar a tocar). Só vai para o log do servidor (`[client]`), para diagnosticar o celular.
 const CLIENT_EVENTS = new Set([
   'boot', 'pause', 'error', 'retry', 'resumed', 'gaveup', 'skip', 'stall',
-  'offline', 'online', 'hidden', 'visible', 'next', 'prev', 'ended', 'blocked', 'seek', 'prefetch', 'start', 'audio',
+  'offline', 'online', 'hidden', 'visible', 'next', 'prev', 'ended', 'blocked', 'seek', 'prefetch', 'start', 'audio', 'cast',
 ]);
 const logValue = (v) => String(v).replace(/[^\w.:-]/g, '_').slice(0, 40);
 // O aparelho reenvia quando a resposta se perde (queda de rede, página fechando): descarta repetidos.
@@ -118,20 +137,5 @@ router.post(
     res.status(204).end();
   }
 );
-
-const streamLimit = rateLimit({ windowMs: 60_000, max: 240 }); // seeks geram várias requisições
-
-// Rotas específicas antes da rota genérica do YouTube.
-router.get('/stream/jamendo/:trackId', streamLimit, wrap((req, res) =>
-  streamService.streamJamendo(req.params.trackId, req, res)
-));
-
-router.get('/stream/archive/:identifier/*', streamLimit, wrap((req, res) =>
-  streamService.streamArchive(req.params.identifier, req.params[0], req, res)
-));
-
-router.get('/stream/:videoId', streamLimit, wrap((req, res) =>
-  streamService.streamYouTube(req.params.videoId, req, res)
-));
 
 module.exports = router;

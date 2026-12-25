@@ -1,7 +1,8 @@
 /**
  * Proxy de streaming de áudio.
- *  - YouTube: URL do áudio resolvida pelo yt-dlp (ytdlp.js: processos permanentes, com a linha
- *    de comando de reserva) e repassada com HTTP Range para o <audio> fazer seek.
+ *  - YouTube: a cópia no disco, se houver (audioCache.js). Senão, URL do áudio resolvida pelo yt-dlp
+ *    (ytdlp.js: processos permanentes, com a linha de comando de reserva) e repassada com HTTP Range
+ *    para o <audio> fazer seek; enquanto isso a música é guardada no disco para as próximas vezes.
  *  - Jamendo / Internet Archive: proxy HTTP simples com repasse de Range.
  */
 const axios = require('axios');
@@ -9,12 +10,16 @@ const NodeCache = require('node-cache');
 const { TTL } = require('../lib/cache');
 const { HttpError } = require('../lib/errors');
 const { jamendoAudioUrl } = require('./fallbacks');
+const { audioCache } = require('./audioCache');
 const ytdlp = require('./ytdlp');
 
 // Cache dedicado com limite de entradas.
-const infoCache = new NodeCache({ stdTTL: TTL.STREAM_INFO, maxKeys: 300, useClones: false });
+const infoCache = new NodeCache({ stdTTL: TTL.STREAM_INFO, maxKeys: 1000, useClones: false });
 
 const VIDEO_ID = /^[\w-]{11}$/;
+
+/** Vídeo do YouTube por trás da faixa (as antigas do MusicBrainz também tocam um), ou null. */
+const videoIdOf = (track) => /^\/api\/stream\/([\w-]{11})$/.exec(track?.streamUrl || '')?.[1] || null;
 
 /* ------------------------------------------------------------------ */
 /* Classificação de erros do yt-dlp                                    */
@@ -83,28 +88,61 @@ function keepOpen(response) {
 
 const MAX_AVAILABILITY_WAIT_MS = 30_000;
 const AVAILABILITY_GRACE_MS = 3000;
+const LONG_AD_MS = 9000;
+const STORE_DELAY_MS = 3000; // deixa o começo da música passar na frente do download para o disco
 
 /**
  * URLs recentes do googlevideo têm um "available_at": pedidos anteriores recebem 403. É o tempo do
- * anúncio que o YouTube mostraria antes do vídeo (5 a 6 s na maioria das medições; uma vez, ~15 s),
- * contado a partir do pedido do yt-dlp. Com a resolução rápida ele é
- * o que mais pesa numa faixa nunca tocada; na pré-carga, passa antes do clique.
- * Espera até lá (com pequena margem). Resolver de novo não adianta: viria outro anúncio. O limite
- * de 30 s é só para não prender a conexão num valor absurdo.
+ * anúncio que o YouTube mostraria antes do vídeo (5 a 6 s na maioria das medições), contado a partir
+ * do pedido do yt-dlp. Com a resolução rápida ele é o que mais pesa numa faixa nunca tocada; na
+ * pré-carga, passa antes do clique. Espera até lá (com pequena margem). O limite de 30 s é só para
+ * não prender a conexão num valor absurdo.
  */
 async function waitUntilAvailable(entry) {
   const wait = entry.availableAt ? entry.availableAt + 300 - Date.now() : 0;
   if (wait > 0) await sleep(Math.min(wait, MAX_AVAILABILITY_WAIT_MS));
 }
 
-/** Pré-resolve as fontes das primeiras faixas para o primeiro play ser imediato. */
-function prefetch(videoIds) {
-  for (const id of videoIds) getAudioSource(id, 'low').catch(() => {});
+/**
+ * Anúncio longo (raro: 10 a 28 s, contra os 5 a 6 s de costume). Enquanto o tempo dele corre, pede
+ * outro endereço, que deve vir com o de sempre, e fica com o que liberar antes.
+ */
+async function avoidLongAd(videoId, entry) {
+  const left = entry.availableAt - Date.now();
+  if (left < LONG_AD_MS) return entry;
+  const started = Date.now();
+  const other = await Promise.race([ytdlp.resolveAudio(videoId).catch(() => null), sleep(left)]);
+  const better = other && other.availableAt < entry.availableAt;
+  const freeIn = better && Math.max(Date.now(), other.availableAt) - started;
+  console.log(
+    `[stream] ${videoId} anúncio longo (${Math.round(left / 1000)} s): ` +
+      (better ? `outro endereço libera em ${Math.round(freeIn / 1000)} s` : 'sem endereço melhor')
+  );
+  return better ? remember(videoId, other) : entry;
 }
 
+/** Pré-resolve as fontes das primeiras faixas para o primeiro play ser imediato. */
+function prefetch(videoIds) {
+  for (const id of videoIds) if (!audioCache.has(id)) getAudioSource(id, 'low').catch(() => {});
+}
+
+/** Guarda o endereço resolvido na memória (as URLs do googlevideo valem ~6 h). */
+function remember(videoId, entry) {
+  try {
+    infoCache.set(videoId, entry);
+  } catch {
+    infoCache.flushAll(); // maxKeys atingido
+    infoCache.set(videoId, entry);
+  }
+  return entry;
+}
+
+/** Formato do áudio do vídeo, se já for conhecido (cópia no disco ou endereço resolvido). */
+const mimeOf = (videoId) => (audioCache.info(videoId) || infoCache.get(videoId))?.mime || null;
+
 /**
- * Resolve a fonte de áudio de um vídeo pelo yt-dlp. O resultado fica em cache (as URLs do
- * googlevideo valem ~6h). `priority: 'low'` = pré-carga (ninguém esperando).
+ * Resolve a fonte de áudio de um vídeo pelo yt-dlp (o resultado fica em cache).
+ * `priority: 'low'` = pré-carga (ninguém esperando).
  */
 const inflight = new Map();
 function getAudioSource(videoId, priority = 'high') {
@@ -120,17 +158,17 @@ function getAudioSource(videoId, priority = 'high') {
 }
 
 async function resolveSource(videoId, priority) {
-  let entry;
   try {
-    entry = await ytdlp.resolveAudio(videoId, { priority });
+    return remember(videoId, await ytdlp.resolveAudio(videoId, { priority }));
   } catch (err) {
     const classified = toStreamError(err, videoId);
     // Pré-carga que nem chegou a ser resolvida (fila cheia, processo reiniciando): nada a concluir.
-    if (err.low && err.unavailable) throw classified;
+    if (err.low && err.unavailable) throw Object.assign(classified, { unavailable: true });
     if (!FATAL.has(classified.code)) ytdlp.suspectOutdated(`falha ${classified.code} em ${videoId}`);
     // A pré-carga (`low`) não usa a linha de comando: ninguém está esperando por ela.
     if (err.via !== 'worker' || err.low || FATAL.has(classified.code)) throw classified;
     // Reserva: o processo permanente errou onde a linha de comando pode acertar (estado velho dele).
+    let entry;
     try {
       entry = await ytdlp.resolveAudio(videoId, { cli: true });
     } catch (cliErr) {
@@ -138,34 +176,66 @@ async function resolveSource(videoId, priority) {
     }
     console.warn(`[stream] processo permanente do yt-dlp falhou para ${videoId} (${err.message}) e a linha de comando resolveu; reiniciando-o.`);
     ytdlp.recycle({ purge: true });
+    return remember(videoId, entry);
   }
+}
 
-  try {
-    infoCache.set(videoId, entry);
-  } catch {
-    infoCache.flushAll(); // maxKeys atingido
-    infoCache.set(videoId, entry);
+// Última vez que alguém esperou por uma música fora do disco (a preparação em segundo plano espera).
+let lastSlowPlayAt = 0;
+const sinceSlowPlay = () => Date.now() - lastSlowPlayAt;
+
+/** Cabeçalhos comuns às respostas do YouTube (disco ou proxy); `range` null = arquivo inteiro. */
+function setAudioHeaders(res, { mime, size, range, source }) {
+  res.setHeader('Content-Type', mime);
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-Audio-Source', source);
+  if (!size) return;
+  const { start, end } = range || { start: 0, end: size - 1 };
+  res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader('Content-Length', end - start + 1);
+  if (range) res.status(206).setHeader('Content-Range', `bytes ${start}-${end}/${size}`);
+}
+
+function unsatisfiable(res, size) {
+  res.status(416).setHeader('Content-Range', `bytes */${size}`);
+  res.end();
+}
+
+/** Toca a cópia guardada no disco. Devolve false se não houver (segue pelo YouTube). */
+async function streamFromDisk(videoId, req, res) {
+  const t0 = Date.now();
+  const file = await audioCache.open(videoId);
+  if (!file) return false;
+  const { handle, size, mime } = file;
+  const range = parseRange(req.headers.range, size);
+  if (range === 'unsatisfiable') {
+    await handle.close();
+    unsatisfiable(res, size);
+    return true;
   }
-  return entry;
+  const { start, end } = range || { start: 0, end: size - 1 };
+  setAudioHeaders(res, { mime, size, range, source: 'youtube/disk' });
+  console.log(`[stream] ${videoId} bytes=${start}-${end} src=disk total=${Date.now() - t0}ms${req.tv ? ' tv=1' : ''}`);
+  await pipeWithErrors(handle.createReadStream({ start, end }), req, res, videoId, () => audioCache.forget(videoId));
+  return true;
 }
 
 async function streamYouTube(videoId, req, res, retry = true) {
   if (!VIDEO_ID.test(videoId)) {
     throw new HttpError(400, 'INVALID_VIDEO_ID', 'ID de vídeo inválido.', { videoId });
   }
+  if (await streamFromDisk(videoId, req, res)) return undefined;
 
   // Tempos de cada etapa, para o log (diagnóstico da demora para começar a tocar).
   const t0 = Date.now();
+  lastSlowPlayAt = t0;
   const src = infoCache.has(videoId) ? 'cache' : inflight.has(videoId) ? 'joined' : null;
-  const entry = await getAudioSource(videoId);
+  const entry = await avoidLongAd(videoId, await getAudioSource(videoId));
   const resolveMs = Date.now() - t0;
   const { size, mime } = entry;
   const range = parseRange(req.headers.range, size);
 
-  if (range === 'unsatisfiable') {
-    res.status(416).setHeader('Content-Range', `bytes */${size}`);
-    return res.end();
-  }
+  if (range === 'unsatisfiable') return unsatisfiable(res, size);
 
   const { start, end } = range || { start: 0, end: size - 1 };
   const invalidate = () => infoCache.del(videoId); // URL expirada/negada: re-resolve na próxima
@@ -206,19 +276,14 @@ async function streamYouTube(videoId, req, res, retry = true) {
     throw toStreamError(err, videoId);
   }
 
-  res.setHeader('Content-Type', mime);
-  res.setHeader('Cache-Control', 'no-store');
-  res.setHeader('X-Audio-Source', 'youtube/yt-dlp');
-  if (size) {
-    res.setHeader('Accept-Ranges', 'bytes');
-    res.setHeader('Content-Length', end - start + 1);
-    if (range) res.status(206).setHeader('Content-Range', `bytes ${start}-${end}/${size}`);
-  }
+  setAudioHeaders(res, { mime, size, range, source: 'youtube/yt-dlp' });
+  // A música começou: guarda o arquivo inteiro para as próximas vezes (e para os próximos seeks).
+  setTimeout(() => audioCache.store(videoId, entry), STORE_DELAY_MS).unref();
 
   console.log(
     `[stream] ${videoId} bytes=${start}-${end} src=${src || entry.via} ` +
       `resolve=${resolveMs}ms${src ? '' : ` queue=${entry.queuedMs || 0}ms`} ` +
-      `wait=${waitMs}ms upstream=${upstreamMs}ms total=${Date.now() - t0}ms${retry ? '' : ' retry=1'}`
+      `wait=${waitMs}ms upstream=${upstreamMs}ms total=${Date.now() - t0}ms${retry ? '' : ' retry=1'}${req.tv ? ' tv=1' : ''}`
   );
   return pipeWithErrors(stream, req, res, videoId, invalidate);
 }
@@ -275,7 +340,16 @@ async function streamArchive(identifier, file, req, res) {
 
 function pipeWithErrors(stream, req, res, id, onError) {
   return new Promise((resolve) => {
-    const cleanup = () => stream.destroy?.();
+    const cleanup = () => {
+      stream.destroy?.();
+      resolve();
+    };
+    // Desistiu enquanto a música era preparada: o 'close' já passou, e a origem (ou o arquivo no
+    // disco) ficaria aberta.
+    if (res.destroyed) {
+      cleanup();
+      return;
+    }
     req.on('close', cleanup); // cliente fechou/seek: aborta o download upstream
 
     stream.on('error', (err) => {
@@ -297,4 +371,14 @@ function pipeWithErrors(stream, req, res, id, onError) {
   });
 }
 
-module.exports = { streamYouTube, streamJamendo, streamArchive, prefetch };
+module.exports = {
+  streamYouTube,
+  streamJamendo,
+  streamArchive,
+  prefetch,
+  getAudioSource,
+  waitUntilAvailable,
+  sinceSlowPlay,
+  videoIdOf,
+  mimeOf,
+};

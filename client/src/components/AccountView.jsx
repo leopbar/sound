@@ -4,6 +4,7 @@ import { Spinner } from './Icons';
 import { APP_BASE } from '../lib/base';
 import { confirmDialog } from '../lib/dialog';
 import { usePlayerStore, forgetPlayerState } from '../store/playerStore';
+import { useCastStore } from '../store/castStore';
 
 const input =
   'w-full rounded-lg border border-surface-600 bg-surface-900 px-3 py-2 outline-none transition focus:border-accent focus:ring-1 focus:ring-accent';
@@ -263,6 +264,7 @@ function DeleteAccount({ hasPassword, userId }) {
           if (!ok) return;
           run(async () => {
             unwrap(await authClient.deleteUser(hasPassword ? { password } : {}));
+            useCastStore.getState().leave();
             forgetPlayerState(userId);
             window.location.assign(APP_BASE);
           });
@@ -315,6 +317,7 @@ export default function AccountView({ session, config }) {
         <button
           type="button"
           onClick={async () => {
+            useCastStore.getState().leave(); // sem a sessão, a TV perderia o acesso no meio da música
             await authClient.signOut();
             forgetPlayerState(session.user.id); // fila e posição salvas neste aparelho
             window.location.assign(APP_BASE); // limpa player, filas e playlists da memória

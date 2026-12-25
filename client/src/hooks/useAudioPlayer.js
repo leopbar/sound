@@ -2,7 +2,7 @@ import { useEffect } from 'react';
 import { engine } from '../lib/audioEngine';
 import { appPath } from '../lib/base';
 import { logEvent } from '../lib/playerLog';
-import { usePlayerStore, selectCurrentTrack, watchStall, stopStallWatch, takePauseIntent } from '../store/playerStore';
+import { usePlayerStore, selectCurrentTrack, isRemote, watchStall, stopStallWatch, takePauseIntent } from '../store/playerStore';
 
 /** Barra de progresso na tela de bloqueio / notificação (posição real do <audio>). */
 function syncPosition() {
@@ -93,6 +93,8 @@ export function useAudioPlayer(userId) {
     };
     const onPageHide = () => store.getState().savePosition(true);
 
+    // Com a música na TV, o <audio> daqui está solto: o que ele disser não vale.
+    for (const [evt, fn] of Object.entries(handlers)) handlers[evt] = (e) => !isRemote() && fn(e);
     for (const [evt, fn] of Object.entries(handlers)) a.addEventListener(evt, fn);
     document.addEventListener('visibilitychange', onVisibility);
     window.addEventListener('pagehide', onPageHide);

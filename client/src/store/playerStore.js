@@ -73,6 +73,25 @@ export function forgetPlayerState(id) {
   clearPlayerLog();
 }
 
+/* -------------------- música restaurada ao abrir o app -------------------- */
+
+/** Dados móveis ou economia de dados. O iPhone não informa a rede: na dúvida, conta como móvel. */
+function onMeteredNetwork() {
+  const c = navigator.connection;
+  if (c?.saveData) return true;
+  if (c?.type) return c.type === 'cellular';
+  return !HAS_VOLUME_CONTROL;
+}
+
+/**
+ * O primeiro ▶ depois de abrir o app era dos mais demorados. No Wi-Fi, a música que ficou na fila
+ * já desce inteira para o aparelho; nos dados móveis, só o servidor se prepara.
+ */
+function getReady(track) {
+  if (onMeteredNetwork()) warmStream(track);
+  else prefetchTrack(track);
+}
+
 /* ------------------------- recuperação de rede ------------------------- */
 
 // Espera entre tentativas com rede (~1 min no total). Sem rede, não conta tentativa: espera o
@@ -96,6 +115,15 @@ const warmed = new Set();
 // Erros "fonte/formato" (code 4) com a faixa boa no servidor, seguidos e com a tela acesa.
 // Um só não basta: um pedido que ficou travado com a tela apagada também termina em code 4.
 let formatErrors = { id: null, n: 0 };
+
+/* ------------------------------- TV ------------------------------- */
+
+// Música na TV (store/castStore.js): { load(index, startAt), play(), pause(), seek(s) }. As ações
+// daqui vão para ela e o <audio> deste aparelho fica solto. null = tocando aqui.
+let remote = null;
+
+/** A música está na TV? (os eventos do <audio> não dizem nada sobre ela) */
+export const isRemote = () => Boolean(remote);
 
 function clearRecovery() {
   if (!recovery) return;
@@ -132,6 +160,9 @@ export function takePauseIntent() {
 export const usePlayerStore = create((set, get) => {
   const current = () => get().queue[get().index] || null;
   const position = () => Math.round(get().currentTime);
+  // O <audio> pode estar adiantado em relação ao último timeupdate (ou ainda em 0, recarregando).
+  const latestPosition = () =>
+    Math.max(get().resumeAt, get().currentTime, engine.trackId === current()?.id ? engine.audio.currentTime || 0 : 0);
   const saveQueue = () => {
     if (userId) writeJSON(queueKey(), { queue: get().queue.slice(0, MAX_SAVED_TRACKS), index: get().index });
   };
@@ -166,6 +197,7 @@ export const usePlayerStore = create((set, get) => {
       const t = pos?.id === track.id && Number.isFinite(pos.t) && pos.t > 0 ? pos.t : 0;
       set({ queue: saved.queue, index, status: 'paused', currentTime: t, resumeAt: t, duration: track.duration || 0 });
       logEvent('boot', { id: track.id, pos: Math.round(t), was: pos?.playing ? 'playing' : 'paused', vol: savedVolume() ?? 'none' });
+      getReady(track);
     },
 
     /** Guarda a posição (no máximo a cada 5 s, ou já com `force`). */
@@ -188,6 +220,12 @@ export const usePlayerStore = create((set, get) => {
       get().playIndex(index);
     },
 
+    /** Toca já estas faixas; elas entram logo depois da atual e a fila segue quando acabarem. */
+    playNow(tracks) {
+      const { queue, index } = get();
+      get().playQueue([...queue.slice(0, index + 1), ...tracks, ...queue.slice(index + 1)], index + 1);
+    },
+
     /** Toca a faixa `index`; `startAt` retoma do meio; `retry` = nova tentativa da recuperação. */
     playIndex(index, { startAt = 0, retry = false } = {}) {
       const track = get().queue[index];
@@ -208,6 +246,10 @@ export const usePlayerStore = create((set, get) => {
       });
       saveQueue();
       get().savePosition(true);
+      if (remote) {
+        remote.load(index, startAt);
+        return;
+      }
       // Cópia local (baixada durante a faixa anterior): toca sem rede, mesmo com a tela apagada.
       const local = cachedUrl(track.id);
       engine.load(local || streamUrl(track), startAt, track.id);
@@ -221,6 +263,10 @@ export const usePlayerStore = create((set, get) => {
       const track = queue[index];
       if (!track) {
         if (queue.length) get().playIndex(0);
+        return;
+      }
+      if (remote) {
+        remote.play();
         return;
       }
       // App reaberto, erro ou desistência depois de quedas de rede: recarrega do ponto onde parou.
@@ -240,8 +286,9 @@ export const usePlayerStore = create((set, get) => {
       clearRecovery();
       stopStallWatch();
       logEvent('pause', { reason: via, id: current()?.id, pos: position() });
-      if (engine.audio.paused) {
-        // Carregando, sem rede ou com erro: o <audio> não vai emitir 'pause'.
+      remote?.pause();
+      if (remote || engine.audio.paused) {
+        // Na TV, carregando, sem rede ou com erro: o <audio> não vai emitir 'pause'.
         set({ status: get().index >= 0 ? 'paused' : 'idle' });
       } else {
         pauseIntent = via;
@@ -280,9 +327,10 @@ export const usePlayerStore = create((set, get) => {
     seek(seconds) {
       if (!Number.isFinite(seconds)) return;
       const track = current();
-      // Sem o <audio> pronto (app reaberto, recuperando): vale para quando ele recarregar.
-      if (track && engine.isReady(track.id)) engine.seek(seconds);
       set({ currentTime: seconds, resumeAt: seconds });
+      if (remote) remote.seek(seconds);
+      // Sem o <audio> pronto (app reaberto, recuperando): vale para quando ele recarregar.
+      else if (track && engine.isReady(track.id)) engine.seek(seconds);
     },
 
     setVolume(volume) {
@@ -366,6 +414,42 @@ export const usePlayerStore = create((set, get) => {
       recovery?.onOnline?.();
     },
 
+    /* ------------------------------- TV ------------------------------- */
+
+    /** A música passa para a TV: solta o <audio> daqui e devolve o ponto de onde ela deve seguir. */
+    attachRemote(target) {
+      const at = latestPosition();
+      generation++;
+      pendingStart = null;
+      clearRecovery();
+      stopStallWatch();
+      remote = target;
+      engine.unload();
+      if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'none'; // o Chrome mostra os controles da TV
+      set({ currentTime: at, resumeAt: at, buffered: 0 });
+      return at;
+    },
+
+    /** A TV saiu: a música fica pausada aqui, no ponto em que estava lá. */
+    detachRemote() {
+      remote = null;
+      set({ status: get().index >= 0 ? 'paused' : 'idle', resumeAt: get().currentTime });
+      get().savePosition(true);
+    },
+
+    /** Notícias da TV: { index, status, currentTime, duration } (só o que tiver mudado). */
+    onRemote({ index = get().index, duration, ...state }) {
+      const moved = index !== get().index;
+      set({
+        ...state,
+        index,
+        duration: duration || (moved ? get().queue[index]?.duration : get().duration) || 0,
+        ...(state.currentTime !== undefined && { resumeAt: state.currentTime }),
+      });
+      if (moved) saveQueue();
+      get().savePosition('status' in state);
+    },
+
     /* ------------------------ erros / recuperação ------------------------ */
 
     /**
@@ -412,13 +496,19 @@ export const usePlayerStore = create((set, get) => {
       }
 
       clearRecovery();
-      const message = probe.message || 'Não foi possível reproduzir esta faixa.';
+      get().skipFailed(probe.message || 'Não foi possível reproduzir esta faixa.');
+    },
+
+    /** Marca a faixa atual como com defeito e vai para a próxima que não falhou (`stop`: para nela). */
+    skipFailed(message, { stop = false } = {}) {
+      const track = current();
+      if (!track) return;
       const { queue, index } = get();
       const failed = { ...get().failed, [track.id]: message };
-      const nextIndex = queue.findIndex((t, i) => i > index && !failed[t.id]);
+      const nextIndex = stop ? -1 : queue.findIndex((t, i) => i > index && !failed[t.id]);
       logEvent('skip', { id: track.id });
-      set({ failed, notice: { id: Date.now(), text: `“${track.title}”: ${message}${nextIndex >= 0 ? ' Pulando…' : ''}` } });
-
+      set({ failed });
+      notify(`“${track.title}”: ${message}${nextIndex >= 0 ? ' Pulando…' : ''}`);
       if (nextIndex >= 0) get().playIndex(nextIndex);
       else set({ status: 'error' });
     },
@@ -436,8 +526,7 @@ export const usePlayerStore = create((set, get) => {
         clearTimeout(recovery.timer);
         window.removeEventListener('online', recovery.onOnline);
       }
-      // O <audio> pode estar adiantado em relação ao último timeupdate.
-      const t = Math.max(get().resumeAt, engine.trackId === track.id ? engine.audio.currentTime || 0 : 0, get().currentTime);
+      const t = latestPosition();
       const offline = navigator.onLine === false;
       // Tela apagada: o Android pode estar segurando a rede até ela acender. Não desiste (fica no
       // último intervalo) e tenta na hora em que a tela acende (retryNow).
@@ -489,3 +578,6 @@ export const usePlayerStore = create((set, get) => {
 });
 
 export const selectCurrentTrack = (s) => s.queue[s.index] || null;
+
+/** Aviso passageiro sobre a barra do player. */
+export const notify = (text) => usePlayerStore.setState({ notice: { id: Date.now(), text } });

@@ -61,6 +61,22 @@ async function migrate() {
       ON playlist_share (playlist_id, recipient_id) WHERE status = 'pending';
     CREATE INDEX IF NOT EXISTS playlist_share_recipient_idx ON playlist_share (recipient_id) WHERE status = 'pending';
     CREATE INDEX IF NOT EXISTS playlist_share_sender_idx ON playlist_share (sender_id) WHERE NOT sender_seen;
+
+    -- Músicas enviadas de um usuário a outro (a faixa vai inteira, já limpa). A linha é apagada
+    -- quando o remetente vê a resposta.
+    CREATE TABLE IF NOT EXISTS track_share (
+      id            text PRIMARY KEY DEFAULT gen_random_uuid()::text,
+      sender_id     text NOT NULL REFERENCES "user"(id) ON DELETE CASCADE,
+      recipient_id  text NOT NULL REFERENCES "user"(id) ON DELETE CASCADE,
+      track         jsonb NOT NULL,
+      status        text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'accepted', 'declined')),
+      created_at    timestamptz NOT NULL DEFAULT now(),
+      responded_at  timestamptz
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS track_share_pending_idx
+      ON track_share (sender_id, recipient_id, (track->>'id')) WHERE status = 'pending';
+    CREATE INDEX IF NOT EXISTS track_share_recipient_idx ON track_share (recipient_id) WHERE status = 'pending';
+    CREATE INDEX IF NOT EXISTS track_share_sender_idx ON track_share (sender_id);
   `);
 }
 

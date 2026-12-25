@@ -15,7 +15,9 @@ const apiRouter = require('./routes/api');
 const playlistsRouter = require('./routes/playlists');
 const adminRouter = require('./routes/admin');
 const sharesRouter = require('./routes/shares');
+const castRouter = require('./routes/cast');
 const ytdlp = require('./services/ytdlp');
+const { audioCache } = require('./services/audioCache');
 const { requireAuth } = require('./middleware/requireAuth');
 const { HttpError } = require('./lib/errors');
 
@@ -39,7 +41,13 @@ app.all(`${api}/auth/*`, toNodeHandler(auth));
 app.get(`${api}/auth-config`, (req, res) => res.json(publicAuthConfig));
 app.use(`${api}/playlists`, requireAuth, playlistsRouter);
 app.use(`${api}/admin`, requireAuth, adminRouter);
-app.use(`${api}/shares`, requireAuth, sharesRouter);
+// A caixa de convites é consultada a cada 20 s com o app na tela: é o sinal de que alguém está
+// usando e o player do YouTube precisa estar analisado antes do próximo clique.
+app.use(`${api}/shares`, requireAuth, (req, res, next) => {
+  ytdlp.keepWarm();
+  next();
+}, sharesRouter);
+app.use(`${api}/cast`, requireAuth, castRouter);
 app.use(api, apiRouter);
 // Healthcheck do Docker (Dockerfile) num caminho fixo, qualquer que seja o subcaminho.
 if (config.basePath) app.get('/api/health', (req, res) => res.json({ ok: true }));
@@ -67,6 +75,7 @@ app.use((err, req, res, next) => {
 });
 
 migrate()
+  .then(() => audioCache.init())
   .then(() => {
     const server = app.listen(config.port, () => {
       console.log(`[server] ouvindo em :${config.port} (app: ${config.appUrl})`);

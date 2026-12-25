@@ -57,12 +57,8 @@ function gridPosition(beats, t) {
 // olhar um pouco à frente compensa (medido: ~35 ms de atraso sem isso).
 const VISUAL_LEAD_S = 0.035;
 
-/** Atraso entre o que o elemento <audio> está tocando e o que sai no alto-falante. */
-function outputLatency() {
-  const ctx = engine.ctx;
-  if (!ctx) return 0;
-  return (ctx.outputLatency || 0) + (ctx.baseLatency || 0);
-}
+// Com a música na TV não há som aqui para medir a intensidade: usa um meio-termo.
+const TV_ENERGY = 0.6;
 
 function targetPose({ b, downbeat, energy, playing, t, beatLen }) {
   if (!playing) {
@@ -134,7 +130,7 @@ export default function Dancer({ className = 'items-center' }) {
       return undefined;
     }
     a.addEventListener('progress', onProgress);
-    timer = setTimeout(start, 10_000);
+    timer = setTimeout(start, engine.clock ? 0 : 10_000); // na TV, este aparelho não está baixando nada
     return stop;
   }, [track?.id, playing]);
 
@@ -163,14 +159,15 @@ export default function Dancer({ className = 'items-center' }) {
       last = t;
       tracker.update(t, playing); // energia (e batida ao vivo enquanto a grade não fica pronta)
 
-      const media = engine.audio.currentTime - outputLatency() + VISUAL_LEAD_S;
+      const media = engine.now() + VISUAL_LEAD_S;
       if (clock == null || !playing || Math.abs(media - clock) > 0.15) clock = media;
       else clock += dt * engine.audio.playbackRate + (media - clock) * 0.1;
 
       const g = gridRef.current?.grid;
       const b = g ? gridPosition(g.beats, clock) : tracker.beats;
       const beatLen = g ? 60 / g.bpm : tracker.period;
-      const target = targetPose({ b, downbeat: g?.downbeat || 0, energy: tracker.energy, playing, t, beatLen });
+      const energy = engine.clock ? TV_ENERGY : tracker.energy;
+      const target = targetPose({ b, downbeat: g?.downbeat || 0, energy, playing, t, beatLen });
 
       const k = 1 - Math.exp(-dt / (playing ? 0.025 : 0.25));
       for (const name of VARS) {

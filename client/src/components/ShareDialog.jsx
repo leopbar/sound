@@ -1,11 +1,18 @@
 import { useEffect, useState } from 'react';
 import { sharesApi } from '../lib/api';
-import { usePlayerStore } from '../store/playerStore';
+import { notify } from '../store/playerStore';
+import { useShareStore } from '../store/shareStore';
 import Modal, { btnPrimary, btnSecondary } from './Modal';
 import { Spinner } from './Icons';
 
-/** Escolha do usuário que vai receber o convite para a playlist. */
-export default function ShareDialog({ playlist, onClose }) {
+/** Janela de envio, aberta por `openCompose({ playlist })` ou `openCompose({ track })`. */
+export default function ShareDialog() {
+  const compose = useShareStore((s) => s.compose);
+  return compose && <Compose {...compose} onClose={useShareStore.getState().closeCompose} />;
+}
+
+/** Escolha do usuário que vai receber a playlist ou a música. */
+function Compose({ playlist, track, onClose }) {
   const [users, setUsers] = useState(null);
   const [error, setError] = useState('');
   const [filter, setFilter] = useState('');
@@ -24,18 +31,22 @@ export default function ShareDialog({ playlist, onClose }) {
     setSending(true);
     setError('');
     try {
-      await sharesApi.send(playlist.id, selected.id);
-      usePlayerStore.setState({ notice: { id: Date.now(), text: `Convite enviado para ${selected.name}.` } });
+      if (track) await sharesApi.sendTrack(track, selected.id);
+      else await sharesApi.send(playlist.id, selected.id);
+      notify(`${track ? 'Música enviada' : 'Convite enviado'} para ${selected.name}.`);
       onClose();
     } catch (err) {
-      setError(err.message || 'Não foi possível enviar o convite.');
+      setError(err.message || 'Não foi possível enviar.');
       setSending(false);
     }
   };
 
   return (
-    <Modal title="Compartilhar lista" onClose={onClose} labelledBy="share-dialog-title">
-      <p className="mb-3 text-zinc-400">Escolha quem vai receber “{playlist.name}”. Se aceitar, a pessoa recebe uma cópia.</p>
+    <Modal title={track ? 'Enviar música' : 'Compartilhar lista'} onClose={onClose} labelledBy="share-dialog-title">
+      <p className="mb-3 break-words text-zinc-400">
+        Escolha quem vai receber “{track ? track.title : playlist.name}”.
+        {playlist && ' Se aceitar, a pessoa recebe uma cópia.'}
+      </p>
       {users && users.length > 6 && (
         <input
           data-autofocus

@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
 import { usePlaylistStore } from '../store/playlistStore';
-import { PlusIcon, CheckIcon } from './Icons';
+import { useShareStore } from '../store/shareStore';
+import { PlusIcon, CheckIcon, SendIcon } from './Icons';
 
 /**
- * Botão "+" para adicionar a faixa a uma playlist (ou criar uma nova). Vira "✓" quando a
- * faixa já está em alguma playlist; o menu continua abrindo para incluí-la em outras.
- * `variant="card"`: canto do card (aparece no hover). `variant="row"`: no fim da linha da lista
- * (idem, mas no fluxo). `variant="bar"`: na PlayerBar (menu abre para cima).
+ * Botão "+" para adicionar a faixa a uma playlist (ou criar uma nova) ou enviá-la a um usuário.
+ * Vira "✓" quando a faixa já está em alguma playlist; o menu continua abrindo para incluí-la em
+ * outras. `variant="card"`: canto do card (aparece no hover). `variant="row"`: no fim da linha da
+ * lista (idem, mas no fluxo). `variant="bar"`: na PlayerBar (menu abre para cima, sem o envio, que
+ * lá tem botão próprio).
  */
 export default function AddToPlaylist({ track, variant = 'card' }) {
   const playlists = usePlaylistStore((s) => s.playlists);
@@ -111,6 +113,19 @@ export default function AddToPlaylist({ track, variant = 'card' }) {
               Criar
             </button>
           </form>
+          {!bar && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setOpen(false);
+                useShareStore.getState().openCompose({ track });
+              }}
+              className="mt-2 flex w-full items-center gap-2 border-t border-surface-600 px-2 pb-1 pt-3 text-left transition hover:text-accent"
+            >
+              <SendIcon width={16} height={16} className="shrink-0" /> Enviar para um usuário…
+            </button>
+          )}
         </div>
       )}
     </div>
